@@ -1,0 +1,379 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import {
+    getAuth,
+    onAuthStateChanged,
+    createUserWithEmailAndPassword,
+    signInWithEmailAndPassword,
+    signOut,
+    sendEmailVerification,
+    signInAnonymously,
+    signInWithCustomToken
+} from 'firebase/auth';
+import { getFirestore, collection, addDoc, onSnapshot } from 'firebase/firestore';
+
+// Definimos las variables globales que se inyectan en el entorno
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Inicializamos Firebase y sus servicios
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+// Componente principal de la aplicación
+const App = () => {
+    // Definimos el estado de la aplicación
+    const [authReady, setAuthReady] = useState(false);
+    const [currentUser, setCurrentUser] = useState(null);
+    const [books, setBooks] = useState([]);
+    const [email, setEmail] = useState('');
+    const [password, setPassword] = useState('');
+    const [isLoginMode, setIsLoginMode] = useState(true);
+    const [isSubmitting, setIsSubmitting] = useState(false);
+    const [alertMessage, setAlertMessage] = useState(null);
+
+    // useEffect para manejar la autenticación inicial de Firebase
+    useEffect(() => {
+        const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                setCurrentUser(user);
+            } else {
+                setCurrentUser(null);
+            }
+            // Marcamos la autenticación como lista después del primer chequeo de onAuthStateChanged
+            setAuthReady(true);
+        });
+
+        const initializeAuth = async () => {
+            if (initialAuthToken) {
+                try {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } catch (error) {
+                    console.error('Error signing in with custom token:', error);
+                    // Si el token falla, intentamos el inicio de sesión anónimo
+                    await signInAnonymously(auth);
+                }
+            } else {
+                await signInAnonymously(auth);
+            }
+        };
+
+        if (!auth.currentUser) {
+            initializeAuth();
+        }
+
+        return () => unsubscribeAuth();
+    }, []);
+
+    // useEffect para obtener los libros de la base de datos
+    useEffect(() => {
+        // Solo intentamos obtener datos si la autenticación está lista
+        if (!authReady) return;
+
+        // Referencia a la colección pública de libros
+        const booksCollectionRef = collection(db, `artifacts/${appId}/public/data/books`);
+        
+        // Creamos un listener en tiempo real para la colección de libros
+        const unsubscribe = onSnapshot(booksCollectionRef, (snapshot) => {
+            const fetchedBooks = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data()
+            }));
+            setBooks(fetchedBooks);
+        });
+
+        // Limpiamos el listener al desmontar el componente
+        return () => unsubscribe();
+    }, [authReady]);
+
+    // Función para manejar el registro o el inicio de sesión
+    const handleAuth = async (event) => {
+        event.preventDefault();
+        setIsSubmitting(true);
+        try {
+            if (isLoginMode) {
+                await signInWithEmailAndPassword(auth, email, password);
+                showAlert('¡Inicio de sesión exitoso!');
+            } else {
+                const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+                await sendEmailVerification(userCredential.user);
+                showAlert('Registro exitoso. Revisa tu correo electrónico para confirmar tu cuenta.');
+            }
+            setEmail('');
+            setPassword('');
+        } catch (error) {
+            console.error('Error de autenticación:', error);
+            let errorMessage = 'Ocurrió un error. Inténtalo de nuevo.';
+            switch (error.code) {
+                case 'auth/email-already-in-use':
+                    errorMessage = 'El correo electrónico ya está en uso.';
+                    break;
+                case 'auth/invalid-email':
+                    errorMessage = 'El correo electrónico no es válido.';
+                    break;
+                case 'auth/weak-password':
+                    errorMessage = 'La contraseña debe tener al menos 6 caracteres.';
+                    break;
+                case 'auth/user-not-found':
+                case 'auth/wrong-password':
+                    errorMessage = 'Correo o contraseña incorrectos.';
+                    break;
+                case 'auth/too-many-requests':
+                    errorMessage = 'Demasiados intentos. Intenta de nuevo más tarde.';
+                    break;
+            }
+            showAlert(errorMessage);
+        } finally {
+            setIsSubmitting(false);
+        }
+    };
+
+    // Función para cerrar la sesión
+    const handleLogout = async () => {
+        try {
+            await signOut(auth);
+            showAlert('Has cerrado sesión exitosamente.');
+        } catch (error) {
+            console.error('Error al cerrar sesión:', error);
+        }
+    };
+
+    // Función para manejar la subida de un archivo (simulado)
+    const handleUpload = async (event) => {
+        event.preventDefault();
+        const fileInput = document.getElementById('book-file');
+        const file = fileInput.files[0];
+        if (!file) {
+            showAlert('Por favor, selecciona un archivo para subir.');
+            return;
+        }
+
+        setIsSubmitting(true);
+
+        // Simulamos la adición del libro a la base de datos
+        try {
+            const newBook = {
+                title: file.name,
+                author: currentUser.email.split('@')[0], // Usamos el email como autor de ejemplo
+                fileUrl: '', // URL del archivo, que se generaría con Firebase Storage
+                fileType: file.type,
+                timestamp: Date.now()
+            };
+
+            const booksCollectionRef = collection(db, `artifacts/${appId}/public/data/books`);
+            await addDoc(booksCollectionRef, newBook);
+            
+            // Limpiamos el input del archivo
+            fileInput.value = null;
+
+            showAlert('Libro subido con éxito a la base de datos. (Simulación)');
+        } catch (error) {
+            console.error('Error al subir el libro:', error);
+            showAlert('Error al subir el libro. Por favor, inténtalo de nuevo.');
+        } finally {
+            setIsSubmitting(false);
+        }
+    };
+
+    // Función para manejar la descarga de un libro (simulado)
+    const handleDownload = (fileUrl, fileName) => {
+        // En una aplicación real, se usaría la URL de Firebase Storage
+        // Aquí simulamos la descarga con un enlace temporal
+        const link = document.createElement('a');
+        link.href = fileUrl;
+        link.setAttribute('download', fileName);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+    };
+
+    // Función para mostrar el mensaje de alerta
+    const showAlert = (message) => {
+        setAlertMessage(message);
+        setTimeout(() => setAlertMessage(null), 5000); // El mensaje desaparece después de 5 segundos
+    };
+
+    // Estado de carga inicial de la aplicación
+    if (!authReady) {
+        return (
+            <div className="flex items-center justify-center min-h-screen bg-gray-100 text-gray-800">
+                <p>Cargando la aplicación...</p>
+            </div>
+        );
+    }
+
+    return (
+        <div className="bg-gray-100 text-gray-800 font-sans min-h-screen flex flex-col">
+            {/* Modal de alerta personalizado */}
+            {alertMessage && (
+                <div className="fixed top-4 left-1/2 -translate-x-1/2 bg-blue-500 text-white py-3 px-6 rounded-xl shadow-lg z-50 transition-transform duration-300 transform scale-100">
+                    {alertMessage}
+                </div>
+            )}
+
+            {/* Encabezado */}
+            <header className="bg-blue-800 text-white p-6 shadow-lg rounded-b-xl">
+                <div className="container mx-auto flex flex-col sm:flex-row justify-between items-center">
+                    <h1 className="text-3xl font-bold mb-4 sm:mb-0">📚 Biblioteca Digital FCJHN</h1>
+                    <nav>
+                        {currentUser ? (
+                            <button onClick={handleLogout} className="bg-red-500 hover:bg-red-600 text-white font-medium py-2 px-4 rounded-xl transition-colors duration-200 shadow-md">
+                                Cerrar Sesión
+                            </button>
+                        ) : (
+                            <button onClick={() => setIsLoginMode(!isLoginMode)} className="bg-green-500 hover:bg-green-600 text-white font-medium py-2 px-4 rounded-xl transition-colors duration-200 shadow-md">
+                                {isLoginMode ? 'Registrarse' : 'Iniciar Sesión'}
+                            </button>
+                        )}
+                    </nav>
+                </div>
+            </header>
+
+            {/* Contenido principal */}
+            <main className="container mx-auto p-8 flex-grow">
+                {currentUser ? (
+                    // Contenido para usuarios logueados
+                    <div className="space-y-12">
+                        {/* Mensaje de bienvenida */}
+                        <div className="text-center">
+                            <h2 className="text-3xl font-semibold text-gray-900 mb-2">
+                                ¡Bienvenido, {currentUser.email ? currentUser.email.split('@')[0] : 'Usuario'}!
+                            </h2>
+                            {currentUser.email && !currentUser.emailVerified && (
+                                <p className="text-red-500 text-sm font-medium">
+                                    Tu correo no ha sido verificado. Por favor, revisa tu bandeja de entrada.
+                                </p>
+                            )}
+                        </div>
+
+                        {/* Sección para Subir un Libro */}
+                        <section id="subir" className="bg-white p-6 rounded-3xl shadow-lg">
+                            <h2 className="text-3xl font-semibold mb-6 text-center text-gray-900">Subir un Libro o Artículo</h2>
+                            <form onSubmit={handleUpload} className="max-w-xl mx-auto space-y-4">
+                                <div className="flex items-center justify-center w-full">
+                                    <label htmlFor="book-file" className="flex flex-col items-center justify-center w-full h-48 border-2 border-gray-300 border-dashed rounded-2xl cursor-pointer bg-gray-50 hover:bg-gray-100 transition-colors duration-200">
+                                        <div className="flex flex-col items-center justify-center pt-5 pb-6">
+                                            <svg className="w-10 h-10 mb-3 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v8"></path></svg>
+                                            <p className="mb-2 text-sm text-gray-500"><span className="font-semibold">Haz clic para subir</span> o arrastra y suelta</p>
+                                            <p className="text-xs text-gray-500">PDF, EPUB, DOCX, etc.</p>
+                                        </div>
+                                        <input id="book-file" type="file" className="hidden" accept=".pdf,.epub,.docx,.txt" />
+                                    </label>
+                                </div>
+                                <button type="submit" disabled={isSubmitting} className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-4 rounded-xl shadow-lg transition-colors duration-200 disabled:opacity-50">
+                                    {isSubmitting ? 'Subiendo...' : 'Subir a la Biblioteca'}
+                                </button>
+                            </form>
+                        </section>
+
+                        {/* Sección de Catálogo de Libros */}
+                        <section id="catalogo" className="bg-white p-6 rounded-3xl shadow-lg">
+                            <h2 className="text-3xl font-semibold mb-6 text-center text-gray-900">Catálogo de Libros</h2>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-8">
+                                {books.length > 0 ? (
+                                    books.map((book) => (
+                                        <div key={book.id} className="book-card bg-gray-50 p-6 rounded-2xl shadow-md border border-gray-200 flex flex-col items-center text-center">
+                                            <div className="w-32 h-44 bg-gray-300 rounded-lg flex items-center justify-center mb-4 overflow-hidden">
+                                                <svg className="w-24 h-24 text-gray-500" fill="currentColor" viewBox="0 0 24 24">
+                                                    <path d="M12 2C6.477 2 2 6.477 2 12s4.477 10 10 10 10-4.477 10-10S17.523 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/>
+                                                </svg>
+                                            </div>
+                                            <h3 className="text-lg font-bold text-gray-900 line-clamp-2">{book.title}</h3>
+                                            <p className="text-sm text-gray-500 mt-1">{book.author || 'Autor Desconocido'}</p>
+                                            <button 
+                                                onClick={() => {
+                                                    // Simulación de descarga (no se descarga un archivo real, solo se muestra el nombre)
+                                                    handleDownload('#', book.title);
+                                                    showAlert(`Simulando la descarga de: ${book.title}`);
+                                                }} 
+                                                className="mt-4 bg-green-500 hover:bg-green-600 text-white font-semibold py-2 px-4 rounded-xl transition-colors duration-200"
+                                            >
+                                                Descargar
+                                            </button>
+                                        </div>
+                                    ))
+                                ) : (
+                                    <p className="col-span-full text-center text-gray-500">No hay libros en la biblioteca. ¡Sube el primero!</p>
+                                )}
+                            </div>
+                        </section>
+                    </div>
+                ) : (
+                    // Formulario de login/registro para usuarios no logueados
+                    <div className="max-w-md mx-auto bg-white p-8 rounded-3xl shadow-lg mt-16">
+                        <h2 className="text-3xl font-bold text-center mb-6 text-gray-900">
+                            {isLoginMode ? 'Inicia Sesión' : 'Regístrate'}
+                        </h2>
+                        <form onSubmit={handleAuth} className="space-y-4">
+                            <div>
+                                <label className="block text-sm font-medium text-gray-700">
+                                    Correo Electrónico
+                                </label>
+                                <input
+                                    type="email"
+                                    value={email}
+                                    onChange={(e) => setEmail(e.target.value)}
+                                    className="mt-1 block w-full px-4 py-2 border border-gray-300 rounded-xl shadow-sm focus:ring-blue-500 focus:border-blue-500"
+                                    required
+                                />
+                            </div>
+                            <div>
+                                <label className="block text-sm font-medium text-gray-700">
+                                    Contraseña
+                                </label>
+                                <input
+                                    type="password"
+                                    value={password}
+                                    onChange={(e) => setPassword(e.target.value)}
+                                    className="mt-1 block w-full px-4 py-2 border border-gray-300 rounded-xl shadow-sm focus:ring-blue-500 focus:border-blue-500"
+                                    required
+                                />
+                            </div>
+                            <button
+                                type="submit"
+                                disabled={isSubmitting}
+                                className="w-full py-3 px-4 rounded-xl text-white font-semibold shadow-lg transition-colors duration-200 disabled:opacity-50
+                                    bg-blue-600 hover:bg-blue-700"
+                            >
+                                {isSubmitting ? 'Cargando...' : (isLoginMode ? 'Ingresar' : 'Registrar')}
+                            </button>
+                        </form>
+                        <p className="mt-4 text-center text-sm text-gray-600">
+                            {isLoginMode ? '¿No tienes una cuenta?' : '¿Ya tienes una cuenta?'}
+                            <span
+                                onClick={() => setIsLoginMode(!isLoginMode)}
+                                className="text-blue-600 hover:text-blue-800 font-medium cursor-pointer ml-1"
+                            >
+                                {isLoginMode ? 'Regístrate' : 'Inicia Sesión'}
+                            </span>
+                        </p>
+                        {!isLoginMode && (
+                            <p className="mt-2 text-center text-xs text-gray-500">
+                                Se enviará un enlace de confirmación a tu correo.
+                            </p>
+                        )}
+                    </div>
+                )}
+            </main>
+
+            {/* Pie de página */}
+            <footer className="bg-gray-800 text-white p-6 rounded-t-xl mt-8">
+                <div className="container mx-auto text-center space-y-2">
+                    <h3 className="text-lg font-semibold">Fundación Cardenal John Henry Newman, Inc. - FCJHN</h3>
+                    <p className="text-sm">
+                        <span className="font-medium">Email:</span> Fundationcjhn@gmail.com
+                        <br />
+                        <span className="font-medium">Teléfono:</span> +1 849 354 5336
+                        <br />
+                        <span className="font-medium">Dirección:</span> Avenida Guarocuya 467, El Millón I, Distrito Nacional, República Dominicana.
+                    </p>
+                    <p className="text-xs text-gray-400 mt-2">&copy; 2025. Todos los derechos reservados.</p>
+                </div>
+            </footer>
+        </div>
+    );
+};
+
+export default App;
